@@ -11,6 +11,7 @@ import { NaturalEarthDataManager } from "./NaturalEarthDataManager";
 import express from "express";
 import { minutesToDurationString } from "./utils/minutesToDurationString";
 import { fetchWithRetry } from "./utils/fetchWithRetry";
+import { getMaxPreviousCacheAgeMs, readPreviousXMLCache, shouldProcessRun } from "./utils/previousCache";
 import { S3 } from "@aws-sdk/client-s3";
 
 const packageJSON = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8"));
@@ -161,20 +162,22 @@ async function run (firstRun: boolean) {
 
 	console.time("Run Parse");
 	const previousPath = path.join(__dirname, "..", "cache", "previous.xml");
-	let previousXML: string | undefined;
-	let previous: { [key: string]: any } | undefined;
-	if (fs.existsSync(previousPath)) {
-		previousXML = fs.readFileSync(previousPath, "utf8");
-		previous = new XMLParser({
-			"ignoreAttributes": false,
-		}).parse(previousXML);
-	}
+	const maxPreviousCacheAgeMs = getMaxPreviousCacheAgeMs(config.refreshInterval);
+	const { "parsed": previous, "isRecent": hasRecentPreviousCache } = readPreviousXMLCache(previousPath, maxPreviousCacheAgeMs);
 
 	const jsonResult = new XMLParser({
 		"ignoreAttributes": false,
 	}).parse(xmlResult);
 
-	if (!firstRun || process.env.NODE_ENV !== "production") {
+	if (firstRun && process.env.NODE_ENV === "production") {
+		if (hasRecentPreviousCache) {
+			console.log("Using recent cached previous.xml on first run.");
+		} else {
+			console.log("No recent cached previous.xml found. Skipping posting on first run.");
+		}
+	}
+
+	if (shouldProcessRun(firstRun, process.env.NODE_ENV, hasRecentPreviousCache)) {
 		let delaysRaw: { [key: string]: any }[] = jsonResult.AIRPORT_STATUS_INFORMATION.Delay_type ?? [];
 		if (typeof delaysRaw === "object" && !Array.isArray(delaysRaw)) {
 			delaysRaw = [delaysRaw];
@@ -184,7 +187,7 @@ async function run (firstRun: boolean) {
 		}).filter((v) => v?.isValid) as Status[];
 		currentDelays = delays;
 
-		let previousDelaysRaw: { [key: string]: any }[] = previous?.AIRPORT_STATUS_INFORMATION.Delay_type ?? [];
+		let previousDelaysRaw: { [key: string]: any }[] = previous?.AIRPORT_STATUS_INFORMATION?.Delay_type ?? [];
 		if (typeof previousDelaysRaw === "object" && !Array.isArray(previousDelaysRaw)) {
 			previousDelaysRaw = [previousDelaysRaw];
 		}
@@ -467,6 +470,7 @@ async function run (firstRun: boolean) {
 		console.log("Done posting social messages.");
 	}
 
+	await fs.promises.mkdir(path.dirname(previousPath), { "recursive": true });
 	await fs.promises.writeFile(previousPath, xmlResult);
 
 	lastSuccessfulRun = Date.now();
